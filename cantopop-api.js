@@ -373,11 +373,89 @@ async function transcribe(audio, contentType, env, hints = []) {
 		};
 	}
 }
+var GEMINI_API = "https://generativelanguage.googleapis.com/v1beta/models";
+/**
+* A second listener for when Deepgram's transcript doesn't match: Gemini transcribes the same
+* clip, knowing the question the child is answering. It is deliberately NOT shown the possible
+* answers (with them it "hears" an answer that wasn't said); the app's own sound matching
+* decides whether what it heard is right.
+*/
+async function hear(audio, contentType, env, question = "") {
+	const key = env.GEMINI_API_KEY;
+	if (!key) return {
+		status: 200,
+		body: {
+			transcript: null,
+			error: "no_key"
+		}
+	};
+	if (audio.length > 2e6) return {
+		status: 413,
+		body: {
+			transcript: null,
+			error: "too_big"
+		}
+	};
+	const model = env.GEMINI_HEAR_MODEL || "gemini-3.8-flash";
+	const q = question.slice(0, 60);
+	try {
+		const r = await fetch(`${GEMINI_API}/${model}:generateContent`, {
+			method: "POST",
+			headers: {
+				"Content-Type": "application/json",
+				"x-goog-api-key": key
+			},
+			body: JSON.stringify({
+				contents: [{ parts: [{ inlineData: {
+					mimeType: contentType.split(";")[0],
+					data: base64(audio)
+				} }, { text: `A 4-year-old child in Hong Kong is answering ${q ? `this question out loud in Cantonese: "${q}"` : "a question out loud in Cantonese"}.
+Transcribe exactly what the child says, in Cantonese written with Traditional characters (spoken Cantonese words like 喺、嘅、咗), as the child actually says it. Young children's tones and consonants may be a little off: write the word they are clearly trying to say. If there is no speech, return an empty string. Don't add anything that isn't said.
+Reply JSON: {"text": "..."}` }] }],
+				generationConfig: {
+					responseMimeType: "application/json",
+					temperature: 0,
+					thinkingConfig: { thinkingBudget: 0 }
+				}
+			})
+		});
+		if (!r.ok) {
+			console.error("Gemini hear error", r.status, (await r.text()).slice(0, 300));
+			return {
+				status: 502,
+				body: {
+					transcript: null,
+					error: `gemini_${r.status}`
+				}
+			};
+		}
+		const raw = (await r.json()).candidates?.[0]?.content?.parts?.map((p) => p.text ?? "").join("") ?? "";
+		return {
+			status: 200,
+			body: { transcript: String(JSON.parse(raw).text ?? "").trim() }
+		};
+	} catch (e) {
+		console.error("Gemini hear failed", e);
+		return {
+			status: 502,
+			body: {
+				transcript: null,
+				error: "network"
+			}
+		};
+	}
+}
+function base64(bytes) {
+	let bin = "";
+	for (let i = 0; i < bytes.length; i += 32768) bin += String.fromCharCode(...bytes.subarray(i, i + 32768));
+	return btoa(bin);
+}
 // server/api.ts
 /**
 * CantoPOP's server routes, in one place for both the Vite dev server and the GoodApp Labs
 * site worker (built into cantopop-api.js by `npm run build:api`):
 *   POST /cantopop/api/transcribe?hint=…   audio → Cantonese transcript (Deepgram)
+*   POST /cantopop/api/hear?q=…            audio → a second transcript (Gemini), for answers Deepgram missed
 *   POST /cantopop/api/story               picks → 5-page story (Gemini)
 *   POST /cantopop/api/story/page          one signed page → picture (Gemini)
 * loadAsset(path) returns a built file's bytes, path relative to /cantopop/ ("images/story/who_dino.jpg").
@@ -388,12 +466,17 @@ async function handleApi(request, env, loadAsset) {
 	const route = url.pathname.replace(/^\/cantopop\/api\//, "").replace(/\/$/, "");
 	if (![
 		"transcribe",
+		"hear",
 		"story",
 		"story/page"
 	].includes(route)) return null;
 	if (request.method !== "POST") return new Response(null, { status: 405 });
 	if (route === "transcribe") {
 		const result = await transcribe(new Uint8Array(await request.arrayBuffer()), request.headers.get("content-type") ?? "audio/webm", env, url.searchParams.getAll("hint"));
+		return Response.json(result.body, { status: result.status });
+	}
+	if (route === "hear") {
+		const result = await hear(new Uint8Array(await request.arrayBuffer()), request.headers.get("content-type") ?? "audio/webm", env, url.searchParams.get("q") ?? "");
 		return Response.json(result.body, { status: result.status });
 	}
 	const input = await request.json().catch(() => null);
