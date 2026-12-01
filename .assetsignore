@@ -7,3 +7,6 @@ migrations
 updates/send_update.py
 .gitignore
 cantopop-api.js
+.git
+.wrangler
+node_modules
